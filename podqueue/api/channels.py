@@ -1,3 +1,4 @@
+import os
 import shutil
 import asyncio
 import logging
@@ -5,7 +6,16 @@ from typing import List, Union, Optional
 from fastapi import APIRouter, Request, HTTPException, status, UploadFile, File
 from pydantic import BaseModel, Field
 from podqueue.config import settings
-from podqueue.core.channels import Channel, load_channels, add_channel, update_channel, delete_channel
+from podqueue.core.channels import (
+    CHANNEL_ID_PATTERN,
+    Channel,
+    load_channels,
+    add_channel,
+    update_channel,
+    delete_channel,
+    is_valid_channel_id,
+    safe_child_path,
+)
 from podqueue.api.auth import require_auth
 from podqueue.core.downloader import resolve_channel_url
 from podqueue.core.castria import CastriaClient, CastriaError
@@ -13,8 +23,20 @@ from podqueue.core.castria import CastriaClient, CastriaError
 router = APIRouter(prefix="/api")
 logger = logging.getLogger("podqueue")
 
+MAX_ARTWORK_BYTES = 10 * 1024 * 1024  # 10 MB
+_ARTWORK_CHUNK_SIZE = 64 * 1024  # 64 KB
+
+
+def _require_valid_channel_id(channel_id: str) -> None:
+    if not is_valid_channel_id(channel_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid channel ID. Only letters, numbers, underscores, and hyphens are allowed.",
+        )
+
+
 class ChannelCreate(BaseModel):
-    id: str = Field(..., min_length=1)
+    id: str = Field(..., min_length=1, pattern=CHANNEL_ID_PATTERN)
     url: str = Field(..., min_length=1)
     limit: int = Field(default=5, ge=1)
     sponsorblock: Union[bool, str] = False
@@ -67,6 +89,7 @@ async def list_channels(request: Request):
 @router.post("/channels")
 async def create_channel(request: Request, data: ChannelCreate):
     require_auth(request)
+    _require_valid_channel_id(data.id)
     
     # Auto convert @username URLs in a thread pool
     try:
@@ -104,7 +127,12 @@ async def list_castria_subscriptions(request: Request):
         )
 
     def _fetch():
-        return CastriaClient().get_subscriptions()
+        client = CastriaClient()
+        try:
+            return client.get_subscriptions()
+        finally:
+            if hasattr(client, "close"):
+                client.close()
 
     try:
         subscriptions = await asyncio.to_thread(_fetch)
@@ -128,6 +156,7 @@ async def list_castria_subscriptions(request: Request):
 @router.put("/channels/{channel_id}")
 async def edit_channel(request: Request, channel_id: str, data: ChannelUpdate):
     require_auth(request)
+    _require_valid_channel_id(channel_id)
     success = await update_channel(
         channel_id,
         limit=data.limit,
@@ -141,22 +170,12 @@ async def edit_channel(request: Request, channel_id: str, data: ChannelUpdate):
         )
     return {"status": "ok", "message": f"Channel '{channel_id}' updated successfully."}
 
-@router.delete("/channels/{channel_id}")
-async def remove_channel_api(request: Request, channel_id: str):
-    require_auth(request)
-    success = await delete_channel(channel_id)
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Channel not found"
-        )
-        
-    # Clean up physical files
-    download_dir = settings.DOWNLOADS_DIR / channel_id
-    feed_file = settings.FEEDS_DIR / f"{channel_id}.xml"
-    state_file = settings.STATE_DIR / f"{channel_id}.last_check"
-    artwork_file = settings.ARTWORK_DIR / f"{channel_id}.jpg"
-    
+def _cleanup_channel_files(channel_id: str) -> None:
+    download_dir = safe_child_path(settings.DOWNLOADS_DIR, channel_id)
+    feed_file = safe_child_path(settings.FEEDS_DIR, f"{channel_id}.xml")
+    state_file = safe_child_path(settings.STATE_DIR, f"{channel_id}.last_check")
+    artwork_file = safe_child_path(settings.ARTWORK_DIR, f"{channel_id}.jpg")
+
     if download_dir.exists():
         shutil.rmtree(download_dir, ignore_errors=True)
     if feed_file.exists():
@@ -165,12 +184,51 @@ async def remove_channel_api(request: Request, channel_id: str):
         state_file.unlink(missing_ok=True)
     if artwork_file.exists():
         artwork_file.unlink(missing_ok=True)
+
+
+@router.delete("/channels/{channel_id}")
+async def remove_channel_api(request: Request, channel_id: str):
+    require_auth(request)
+    _require_valid_channel_id(channel_id)
+    success = await delete_channel(channel_id)
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Channel not found"
+        )
+        
+    # Clean up physical files off the event loop
+    await asyncio.to_thread(_cleanup_channel_files, channel_id)
         
     return {"status": "ok", "message": f"Channel '{channel_id}' and all associated files deleted."}
+
+def _save_artwork_stream(file_obj, artwork_file) -> int:
+    artwork_file.parent.mkdir(parents=True, exist_ok=True)
+    temp_file = artwork_file.with_suffix(f".tmp.{os.getpid()}")
+    total = 0
+    try:
+        with open(temp_file, "wb") as out:
+            while True:
+                chunk = file_obj.read(_ARTWORK_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_ARTWORK_BYTES:
+                    raise ValueError("Image exceeds maximum allowed size of 10 MB.")
+                out.write(chunk)
+        if total == 0:
+            raise ValueError("Uploaded image file is empty.")
+        temp_file.replace(artwork_file)
+        return total
+    except Exception:
+        temp_file.unlink(missing_ok=True)
+        raise
+
 
 @router.post("/channels/{channel_id}/artwork")
 async def upload_channel_artwork(request: Request, channel_id: str, file: UploadFile = File(...)):
     require_auth(request)
+    _require_valid_channel_id(channel_id)
     
     # Verify the channel exists first
     channels = await load_channels()
@@ -180,19 +238,24 @@ async def upload_channel_artwork(request: Request, channel_id: str, file: Upload
             detail="Channel not found"
         )
         
-    # Validate content type/extension
-    if not file.content_type.startswith("image/"):
+    # Validate content type safely (may be None)
+    content_type = file.content_type or ""
+    if not content_type.startswith("image/"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="File must be an image"
         )
          
-    # Save the artwork to the artwork directory as channel_id.jpg
-    artwork_file = settings.ARTWORK_DIR / f"{channel_id}.jpg"
+    # Save the artwork atomically inside ARTWORK_DIR as channel_id.jpg
+    artwork_file = safe_child_path(settings.ARTWORK_DIR, f"{channel_id}.jpg")
     
     try:
-        with open(artwork_file, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        await asyncio.to_thread(_save_artwork_stream, file.file, artwork_file)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
     except Exception as e:
         logger.error(f"Error saving uploaded artwork for {channel_id}: {e}")
         raise HTTPException(

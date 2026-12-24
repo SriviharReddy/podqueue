@@ -1,17 +1,41 @@
 import os
+import re
 import json
 import logging
 import asyncio
 import threading
+from pathlib import Path
 from typing import List, Union, Optional
 from pydantic import BaseModel, Field
 from podqueue.config import settings
 
 logger = logging.getLogger("podqueue")
 
+CHANNEL_ID_PATTERN = r"^[a-zA-Z0-9_-]+$"
+_CHANNEL_ID_RE = re.compile(CHANNEL_ID_PATTERN)
+
+
+def is_valid_channel_id(channel_id: str) -> bool:
+    """Return True when channel_id contains only safe URL/path characters."""
+    return bool(channel_id) and bool(_CHANNEL_ID_RE.match(channel_id))
+
+
+def safe_child_path(base_dir: Path, filename: str) -> Path:
+    """Resolve filename inside base_dir and reject any path traversal attempt."""
+    base_resolved = base_dir.resolve()
+    candidate = (base_resolved / filename).resolve()
+    try:
+        candidate.relative_to(base_resolved)
+    except ValueError as e:
+        raise ValueError(f"Path '{filename}' escapes base directory '{base_dir}'") from e
+    if candidate == base_resolved:
+        raise ValueError(f"Path '{filename}' must refer to a child inside '{base_dir}'")
+    return candidate
+
+
 class Channel(BaseModel):
-    id: str
-    url: str
+    id: str = Field(..., min_length=1, pattern=CHANNEL_ID_PATTERN)
+    url: str = Field(..., min_length=1)
     limit: int = Field(default=5, ge=1)
     sponsorblock: Union[bool, str] = False
     check_interval_hours: int = Field(default=1, ge=1)
@@ -30,6 +54,7 @@ def _load_channels_raw() -> list:
         return []
 
 def _save_channels_raw(channels_data: list):
+    temp_file = None
     try:
         target = settings.CHANNELS_FILE
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -39,9 +64,16 @@ def _save_channels_raw(channels_data: list):
             f.flush()
             os.fsync(f.fileno())
         temp_file.replace(target)
+        temp_file = None
     except Exception as e:
         logger.error(f"Error saving channels.json: {e}")
         raise
+    finally:
+        if temp_file is not None:
+            try:
+                temp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 def load_channels_sync() -> List[Channel]:
     with _channels_lock:
         raw = _load_channels_raw()

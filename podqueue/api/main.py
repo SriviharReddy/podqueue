@@ -23,6 +23,11 @@ mimetypes.add_type("application/xml", ".xml")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup actions
+    if settings.ADMIN_PASSWORD == "changeme":
+        logger.warning("ADMIN_PASSWORD is still set to the default 'changeme'. Change it in .env!")
+    if settings.SESSION_SECRET == "changeme":
+        logger.warning("SESSION_SECRET is still set to the default 'changeme'. Change it in .env!")
+
     loop = asyncio.get_running_loop()
     
     # Initialize background scheduler
@@ -46,7 +51,8 @@ app.add_middleware(
     SessionMiddleware,
     secret_key=settings.SESSION_SECRET,
     session_cookie="podqueue_session",
-    max_age=30 * 24 * 3600  # 30 days
+    max_age=30 * 24 * 3600,  # 30 days
+    same_site="lax",
 )
 
 # Register routers

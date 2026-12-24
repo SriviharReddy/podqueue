@@ -33,10 +33,13 @@ import datetime
 import hashlib
 import json
 import logging
+import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import requests
 
@@ -64,6 +67,7 @@ _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 
 # access tokens are keyed by (base_url, email) and reused for the process lifetime
 _TOKEN_CACHE: Dict[str, str] = {}
+_TOKEN_CACHE_LOCK = threading.Lock()
 
 
 class CastriaError(RuntimeError):
@@ -118,6 +122,20 @@ class CastriaClient:
         self.app_version = str(app_version or settings.CASTRIA_APP_VERSION)
         self.session = session or requests.Session()
         self._token: Optional[str] = None
+        self._owns_session = session is None
+
+    def close(self) -> None:
+        if self._owns_session and self.session is not None:
+            try:
+                self.session.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "CastriaClient":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     # -- auth --------------------------------------------------------------
     @property
@@ -133,9 +151,12 @@ class CastriaClient:
     def login(self, force: bool = False) -> str:
         if not force and self._token:
             return self._token
-        if not force and _TOKEN_CACHE.get(self._cache_key):
-            self._token = _TOKEN_CACHE[self._cache_key]
-            return self._token
+        if not force:
+            with _TOKEN_CACHE_LOCK:
+                cached = _TOKEN_CACHE.get(self._cache_key)
+            if cached:
+                self._token = cached
+                return self._token
         if not self.email or not self.password:
             raise CastriaAuthError("CASTRIA_EMAIL / CASTRIA_PASSWORD are not configured")
 
@@ -163,7 +184,8 @@ class CastriaClient:
         if not token:
             raise CastriaAuthError("login response did not contain an accessToken")
         self._token = token
-        _TOKEN_CACHE[self._cache_key] = token
+        with _TOKEN_CACHE_LOCK:
+            _TOKEN_CACHE[self._cache_key] = token
         job_logger.info(f"Authenticated with Castria as {data.get('username') or self.email}")
         return token
 
@@ -513,6 +535,12 @@ def _write_info_json(
         json.dump(data, fh, indent=2, ensure_ascii=False)
 
 
+def _is_same_origin(url: str, base_url: str) -> bool:
+    u = urlparse(url)
+    b = urlparse(base_url)
+    return bool(u.scheme and u.netloc) and (u.scheme.lower(), u.netloc.lower()) == (b.scheme.lower(), b.netloc.lower())
+
+
 def _cache_channel_artwork(channel_id: str, subscription: dict, client: CastriaClient) -> None:
     url = subscription.get("imageUrl") or ""
     if not url:
@@ -522,16 +550,33 @@ def _cache_channel_artwork(channel_id: str, subscription: dict, client: CastriaC
     out = settings.ARTWORK_DIR / f"{channel_id}.jpg"
     if out.exists():
         return
+    headers = client._headers(auth=_is_same_origin(url, client.base_url))
+    resp = None
+    temp_out = None
     try:
-        resp = client.session.get(url, headers=client._headers(), timeout=30)
+        resp = client.session.get(url, headers=headers, timeout=30)
         if resp.status_code == 200 and resp.content:
             settings.ARTWORK_DIR.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(resp.content)
+            temp_out = out.with_suffix(f".tmp.{os.getpid()}")
+            temp_out.write_bytes(resp.content)
+            temp_out.replace(out)
+            temp_out = None
             job_logger.info(f"Cached Castria artwork for {channel_id}")
         else:
             job_logger.warning(f"Could not fetch artwork for {channel_id}: HTTP {resp.status_code}")
-    except requests.RequestException as e:
+    except (requests.RequestException, OSError) as e:
         job_logger.warning(f"Could not fetch artwork for {channel_id}: {e}")
+    finally:
+        if temp_out is not None:
+            try:
+                temp_out.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
 
 
 def _process_episode(client: CastriaClient, channel: Channel, episode: dict, download_dir: Path, archive_file: Path) -> None:
