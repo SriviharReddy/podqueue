@@ -105,6 +105,7 @@ def generate_rss(feed_name: str, podcast_dir: Path):
     audio_stems = {p.stem for p in raw_audio_files}
 
     episode_entries = []
+    parsed_by_stem = {}
     for file_path in raw_audio_files:
         video_id = file_path.stem
         info_file_path = podcast_dir / f"{video_id}.info.json"
@@ -115,6 +116,7 @@ def generate_rss(feed_name: str, podcast_dir: Path):
                     episode_info = json.load(f)
             except Exception as e:
                 job_logger.error(f"Error reading episode info for {video_id}: {e}")
+        parsed_by_stem[video_id] = episode_info
         sort_key = get_episode_sort_key(file_path, info=episode_info)
         episode_entries.append((sort_key, file_path, episode_info))
 
@@ -130,17 +132,21 @@ def generate_rss(feed_name: str, podcast_dir: Path):
         job_logger.info(f"Found channel info file: {channel_info_file.name}")
 
         try:
-            with open(channel_info_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                channel_title = strip_xml_control_chars(data.get("channel") or feed_name)
-                channel_desc = f"A podcast stream of audio from {channel_title}"
+            stem = channel_info_file.name[:-10]
+            if stem in parsed_by_stem and isinstance(parsed_by_stem[stem], dict):
+                data = parsed_by_stem[stem]
+            else:
+                with open(channel_info_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            channel_title = strip_xml_control_chars(data.get("channel") or feed_name)
+            channel_desc = f"A podcast stream of audio from {channel_title}"
 
-                if not local_image_url:
-                    image_to_download = get_best_thumbnail(data.get("thumbnails", []))
-                    if image_to_download:
-                        local_image_url = cache_artwork(feed_name, image_to_download)
-                    else:
-                        job_logger.info(f"No thumbnail found for {feed_name}")
+            if not local_image_url:
+                image_to_download = get_best_thumbnail(data.get("thumbnails", []))
+                if image_to_download:
+                    local_image_url = cache_artwork(feed_name, image_to_download)
+                else:
+                    job_logger.info(f"No thumbnail found for {feed_name}")
         except Exception as e:
             job_logger.error(f"Error reading channel info JSON for {feed_name}: {e}")
     else:
