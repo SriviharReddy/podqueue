@@ -18,8 +18,8 @@ echo "✓ Run directories created under ./data"
 if [ ! -f .env ]; then
     if [ -f .env.example ]; then
         cp .env.example .env
-        # Generate a random session secret
-        RAND_SECRET=$(head -c 16 /dev/urandom | xxd -p 2>/dev/null || echo "secret_$(date +%s)")
+        # Generate a cryptographically strong random session secret
+        RAND_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
         sed -i "s/SESSION_SECRET=changeme/SESSION_SECRET=$RAND_SECRET/g" .env
         echo "✓ Created .env file from template (with auto-generated SESSION_SECRET)"
         echo "  IMPORTANT: Update ADMIN_PASSWORD and BASE_URL in the .env file!"
@@ -27,7 +27,8 @@ if [ ! -f .env ]; then
         echo "⚠ Warning: .env.example not found. Creating manual .env placeholder."
         echo "BASE_URL=http://YOUR_SERVER_IP" > .env
         echo "ADMIN_PASSWORD=changeme" >> .env
-        echo "SESSION_SECRET=secret_$(date +%s)" >> .env
+        RAND_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+        echo "SESSION_SECRET=$RAND_SECRET" >> .env
     fi
 else
     echo "✓ .env already exists"
@@ -70,6 +71,19 @@ if ! command -v ffmpeg &> /dev/null; then
     echo "  Please install ffmpeg (e.g. 'sudo apt install ffmpeg' on Ubuntu)."
 fi
 
+# Check for node (needed for Castria ad-skip alignment)
+if ! command -v node &> /dev/null; then
+    echo
+    echo "⚠ Warning: node (Node.js) is not installed or not in PATH."
+    echo "  Node.js is optional and only required for Castria ad-skip alignment."
+fi
+
+# Read HOST/PORT from .env with safe defaults
+APP_HOST=$(grep -E '^HOST=' .env | head -n1 | cut -d= -f2- | cut -d'#' -f1 | tr -d '[:space:]')
+APP_PORT=$(grep -E '^PORT=' .env | head -n1 | cut -d= -f2- | cut -d'#' -f1 | tr -d '[:space:]')
+APP_HOST=${APP_HOST:-0.0.0.0}
+APP_PORT=${APP_PORT:-8000}
+
 # Systemd unit generation
 echo
 echo "======================================"
@@ -89,7 +103,7 @@ After=network.target
 Type=simple
 User=$(whoami)
 WorkingDirectory=$REPO_ROOT
-ExecStart=$REPO_ROOT/venv/bin/uvicorn podqueue.api.main:app --host 0.0.0.0 --port 8000 --workers 1
+ExecStart=$REPO_ROOT/venv/bin/uvicorn podqueue.api.main:app --host $APP_HOST --port $APP_PORT --workers 1
 Restart=always
 RestartSec=1s
 Nice=19
@@ -112,7 +126,7 @@ WantedBy=multi-user.target"
 else
     echo "Skipping systemd installation. You can launch manually via:"
     echo "  source venv/bin/activate"
-    echo "  uvicorn podqueue.api.main:app --host 0.0.0.0 --port 8000"
+    echo "  uvicorn podqueue.api.main:app --host $APP_HOST --port $APP_PORT"
 fi
 
 echo
