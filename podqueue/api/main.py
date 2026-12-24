@@ -11,13 +11,19 @@ from podqueue.config import settings, ROOT_DIR
 from podqueue.api.auth import router as auth_router, require_auth
 from podqueue.api.channels import router as channels_router
 from podqueue.api.jobs import router as jobs_router
+from urllib.parse import quote
 from podqueue.core.scheduler import init_scheduler, shutdown_scheduler
 from podqueue.core.job_runner import shutdown_job_runner
+from podqueue.utils.media import count_audio_files
 logger = logging.getLogger("podqueue")
 
 # Ensure standard podcast media MIME types are registered across all OS environments
 mimetypes.add_type("audio/mp4", ".m4a")
 mimetypes.add_type("audio/mpeg", ".mp3")
+mimetypes.add_type("audio/wav", ".wav")
+mimetypes.add_type("audio/flac", ".flac")
+mimetypes.add_type("audio/ogg", ".ogg")
+mimetypes.add_type("audio/opus", ".opus")
 mimetypes.add_type("application/xml", ".xml")
 
 @asynccontextmanager
@@ -60,41 +66,41 @@ app.include_router(auth_router)
 app.include_router(channels_router)
 app.include_router(jobs_router)
 
+def _collect_feeds() -> list:
+    feeds = []
+    if not settings.FEEDS_DIR.exists():
+        return feeds
+    for file_path in settings.FEEDS_DIR.glob("*.xml"):
+        feed_url = f"{settings.BASE_URL}/feeds/{quote(file_path.name)}"
+        try:
+            tree = ET.parse(file_path)
+            root = tree.getroot()
+            channel = root.find("channel")
+            title_el = channel.find("title") if channel is not None else None
+            title = title_el.text if title_el is not None and title_el.text else file_path.stem
+            audio_count = count_audio_files(settings.DOWNLOADS_DIR / file_path.stem)
+            feeds.append({
+                "name": file_path.stem,
+                "title": title,
+                "url": feed_url,
+                "audio_count": audio_count,
+            })
+        except Exception as e:
+            logger.error(f"Error parsing feed {file_path.name}: {e}")
+            feeds.append({
+                "name": file_path.stem,
+                "title": file_path.stem,
+                "url": feed_url,
+                "audio_count": 0,
+            })
+    return feeds
+
+
 # GET /api/feeds - lists generated RSS feeds with metadata
 @app.get("/api/feeds")
 async def list_feeds(request: Request):
     require_auth(request)
-    feeds = []
-    
-    if settings.FEEDS_DIR.exists():
-        for file_path in settings.FEEDS_DIR.glob("*.xml"):
-            try:
-                tree = ET.parse(file_path)
-                root = tree.getroot()
-                channel = root.find("channel")
-                title = channel.find("title").text if channel is not None and channel.find("title") is not None else file_path.stem
-                
-                downloads_subdir = settings.DOWNLOADS_DIR / file_path.stem
-                audio_count = len([
-                    f for f in (list(downloads_subdir.glob("*.m4a")) + list(downloads_subdir.glob("*.mp3")))
-                    if f.is_file() and not f.name.endswith(".info.json") and ".temp." not in f.name and ".part" not in f.name
-                ]) if downloads_subdir.exists() else 0
-                
-                feeds.append({
-                    "name": file_path.stem,
-                    "title": title,
-                    "url": f"{settings.BASE_URL}/feeds/{file_path.name}",
-                    "audio_count": audio_count
-                })
-            except Exception as e:
-                logger.error(f"Error parsing feed {file_path.name}: {e}")
-                feeds.append({
-                    "name": file_path.stem,
-                    "title": file_path.stem,
-                    "url": f"{settings.BASE_URL}/feeds/{file_path.name}",
-                    "audio_count": 0
-                })
-    return feeds
+    return await asyncio.to_thread(_collect_feeds)
 
 # Public static mounts (without auth) supporting range requests
 app.mount("/feeds", StaticFiles(directory=str(settings.FEEDS_DIR)), name="feeds")

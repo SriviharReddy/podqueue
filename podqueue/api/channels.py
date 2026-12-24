@@ -19,6 +19,7 @@ from podqueue.core.channels import (
 from podqueue.api.auth import require_auth
 from podqueue.core.downloader import resolve_channel_url
 from podqueue.core.castria import CastriaClient, CastriaError
+from podqueue.utils.media import count_audio_files
 
 router = APIRouter(prefix="/api")
 logger = logging.getLogger("podqueue")
@@ -47,20 +48,10 @@ class ChannelUpdate(BaseModel):
     sponsorblock: Optional[Union[bool, str]] = None
     check_interval_hours: Optional[int] = Field(default=None, ge=1)
 
-@router.get("/channels")
-async def list_channels(request: Request):
-    require_auth(request)
-    channels = await load_channels()
+def _build_channels_response(channels) -> list:
     result = []
     for c in channels:
-        # Check files count
-        downloads_subdir = settings.DOWNLOADS_DIR / c.id
-        audio_count = 0
-        if downloads_subdir.exists():
-            audio_count = len([
-                f for f in (list(downloads_subdir.glob("*.m4a")) + list(downloads_subdir.glob("*.mp3")))
-                if f.is_file() and not f.name.endswith(".info.json") and ".temp." not in f.name and ".part" not in f.name
-            ])
+        audio_count = count_audio_files(settings.DOWNLOADS_DIR / c.id)
         last_check = None
         next_check = None
         last_check_file = settings.STATE_DIR / f"{c.id}.last_check"
@@ -73,7 +64,7 @@ async def list_channels(request: Request):
                     next_check = t + (c.check_interval_hours * 3600)
             except Exception:
                 pass
-                
+
         result.append({
             "id": c.id,
             "url": c.url,
@@ -82,9 +73,16 @@ async def list_channels(request: Request):
             "check_interval_hours": c.check_interval_hours,
             "audio_count": audio_count,
             "last_check": last_check,
-            "next_check": next_check
+            "next_check": next_check,
         })
     return result
+
+
+@router.get("/channels")
+async def list_channels(request: Request):
+    require_auth(request)
+    channels = await load_channels()
+    return await asyncio.to_thread(_build_channels_response, channels)
 
 @router.post("/channels")
 async def create_channel(request: Request, data: ChannelCreate):
