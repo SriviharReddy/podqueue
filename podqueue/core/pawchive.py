@@ -9,8 +9,10 @@ import html
 import shutil
 import requests
 from pathlib import Path
+from urllib.parse import urlparse
 from podqueue.config import settings
 from podqueue.core.channels import Channel
+from podqueue.utils.media import strip_html_tags
 
 logger = logging.getLogger("podqueue")
 job_logger = logging.getLogger("podqueue_job")
@@ -32,15 +34,6 @@ def _pawchive_throttle():
 
 def is_pawchive_url(url: str) -> bool:
     return "pawchive." in url.lower()
-
-def strip_html_tags(text: str) -> str:
-    if not text:
-        return ""
-    text = re.sub(r'</?p\s*[^>]*>', '\n', text)
-    text = re.sub(r'<br\s*/?>', '\n', text)
-    text = re.sub(r'<[^>]+>', '', text)
-    text = re.sub(r'\n+', '\n', text).strip()
-    return text
 
 _JSON_VALUE_STARTS = '[{"-0123456789tfn'
 
@@ -92,32 +85,20 @@ def _extract_metadata(item):
     return None
 
 def run_pawchive_download(channel: Channel, force: bool = False):
-    from podqueue.core.downloader import cleanup_old_episodes, cleanup_leftovers
+    from podqueue.core.downloader import cleanup_old_episodes, cleanup_leftovers, is_check_due, write_last_check
     job_logger.info(f"Starting Pawchive podcast sync for {channel.id}...")
     failed_downloads = False
     
     # Check interval
-    last_check_file = settings.STATE_DIR / f"{channel.id}.last_check"
     current_time = int(time.time())
-    
-    if not force and last_check_file.exists():
-        try:
-            last_check_str = last_check_file.read_text().strip()
-            if last_check_str.isdigit():
-                last_check_time = int(last_check_str)
-                next_check_time = last_check_time + (channel.check_interval_hours * 3600)
-                if current_time < next_check_time:
-                    remaining_minutes = (next_check_time - current_time + 59) // 60
-                    job_logger.info(f"Skipping {channel.id}. Next check in about {remaining_minutes} minute(s).")
-                    return
-        except Exception as e:
-            job_logger.error(f"Error reading last check file for {channel.id}: {e}")
+    if not is_check_due(channel, current_time, force=force):
+        return
 
     download_dir = settings.DOWNLOADS_DIR / channel.id
     download_dir.mkdir(parents=True, exist_ok=True)
     archive_file = download_dir / "archive.txt"
     cleanup_leftovers(download_dir)
-    cleanup_old_episodes(download_dir, archive_file, channel.limit)
+    cleanup_old_episodes(download_dir, archive_file, channel.limit, archive_prefix="pawchive")
 
     # Build archive set
     archive_set = set()
@@ -163,7 +144,15 @@ def run_pawchive_download(channel: Channel, force: bool = False):
         cmd.extend(["--proxy", settings.YTDLP_PROXY])
 
     try:
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore")
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=300,
+        )
         if result.returncode != 0:
             job_logger.error(f"gallery-dl failed with code {result.returncode}: {result.stderr}")
             return
@@ -176,20 +165,26 @@ def run_pawchive_download(channel: Channel, force: bool = False):
                 meta = _extract_metadata(item)
                 if meta:
                     post_id = meta.get("id")
-                    if post_id:
-                        posts_metadata[post_id] = meta
+                    if post_id is not None and str(post_id) != "":
+                        posts_metadata[str(post_id)] = meta
         if not posts_metadata:
             job_logger.warning(
                 f"gallery-dl returned no posts for {target_url} "
                 f"({len(result.stdout)} bytes of stdout) - upstream may have changed its output format."
             )
+    except subprocess.TimeoutExpired:
+        job_logger.error(f"gallery-dl timed out after 300s for {target_url}")
+        return
     except Exception as e:
         job_logger.error(f"Error executing gallery-dl: {e}")
         return
 
+    parsed_origin = urlparse(target_url)
+    icon_origin = f"{parsed_origin.scheme}://{parsed_origin.netloc}" if parsed_origin.scheme and parsed_origin.netloc else "https://pawchive.st"
+
     # Download new posts
     new_posts = []
-    for post_id, meta in sorted(posts_metadata.items(), key=lambda x: x[1].get("date", ""), reverse=True):
+    for post_id, meta in sorted(posts_metadata.items(), key=lambda x: str(x[1].get("date") or ""), reverse=True):
         if post_id not in archive_set:
             attachments = meta.get("attachments", [])
             audio_url = None
@@ -197,8 +192,8 @@ def run_pawchive_download(channel: Channel, force: bool = False):
             audio_ext = "mp3"
             allowed_exts = {"mp3", "m4a", "wav", "flac", "ogg", "opus"}
             for att in attachments:
-                ext = att.get("extension", "").lower()
-                url_clean = att.get("url", "").split("?")[0].lower()
+                ext = (att.get("extension") or "").lower()
+                url_clean = (att.get("url") or "").split("?")[0].lower()
                 for candidate_ext in allowed_exts:
                     if ext == candidate_ext or url_clean.endswith(f".{candidate_ext}"):
                         audio_url = att.get("url")
@@ -245,19 +240,21 @@ def run_pawchive_download(channel: Channel, force: bool = False):
                     else:
                         job_logger.info(f"Starting fresh download (attempt {attempt}/{max_retries})...")
                         
+                    response = None
                     try:
                         _pawchive_throttle()
                         response = requests.get(audio_url, headers=headers_copy, proxies=proxies, stream=True, timeout=30)
                         
                         if downloaded_bytes > 0:
                             if response.status_code == 200:
-                                job_logger.warning(f"Server returned 200 OK for Range request. Restarting download from byte 0...")
+                                job_logger.warning("Server returned 200 OK for Range request. Restarting download from byte 0...")
                                 temp_path.unlink(missing_ok=True)
                                 downloaded_bytes = 0
                             elif response.status_code != 206:
                                 job_logger.warning(f"Server rejected Range request with code {response.status_code}. Restarting download...")
                                 temp_path.unlink(missing_ok=True)
                                 downloaded_bytes = 0
+                                response.close()
                                 _pawchive_throttle()
                                 response = requests.get(audio_url, headers=headers, proxies=proxies, stream=True, timeout=30)
                         
@@ -278,9 +275,15 @@ def run_pawchive_download(channel: Channel, force: bool = False):
                             sleep_time = min(30, 2 ** attempt)
                             job_logger.info(f"Sleeping {sleep_time} seconds before retry...")
                             time.sleep(sleep_time)
+                    finally:
+                        if response is not None:
+                            try:
+                                response.close()
+                            except Exception:
+                                pass
                             
                 if temp_path.exists() and success:
-                    temp_path.rename(dest_path)
+                    temp_path.replace(dest_path)
                         
                     # Extract actual duration using ffprobe
                     from podqueue.utils.media import get_audio_duration
@@ -288,15 +291,16 @@ def run_pawchive_download(channel: Channel, force: bool = False):
 
                     # Write info.json
                     info_path = download_dir / f"{post_id}.info.json"
-                    raw_date = meta.get("date", "").split(" ")[0].replace("-", "")
-                    artist_name = meta.get("user_profile", {}).get("name") or meta.get("username") or channel.id
-                    avatar_url = f"https://pawchive.st/icons/patreon/{meta.get('user')}" if meta.get('user') else ""
+                    raw_date = str(meta.get("date") or "").split(" ")[0].replace("-", "")
+                    user_profile = meta.get("user_profile") if isinstance(meta.get("user_profile"), dict) else {}
+                    artist_name = user_profile.get("name") or meta.get("username") or channel.id
+                    avatar_url = f"{icon_origin}/icons/patreon/{meta.get('user')}" if meta.get("user") else ""
                     
                     info_data = {
                         "id": post_id,
                         "title": meta.get("title") or f"Post {post_id}",
                         "upload_date": raw_date,
-                        "description": strip_html_tags(meta.get("content", "")),
+                        "description": strip_html_tags(meta.get("content") or ""),
                         "duration": duration,
                         "channel": artist_name,
                         "thumbnails": [{"url": avatar_url, "width": 400, "height": 400}] if avatar_url else []
@@ -317,15 +321,12 @@ def run_pawchive_download(channel: Channel, force: bool = False):
                     temp_path.unlink()
 
     cleanup_leftovers(download_dir)
-    cleanup_old_episodes(download_dir, archive_file, channel.limit)
+    cleanup_old_episodes(download_dir, archive_file, channel.limit, archive_prefix="pawchive")
 
     # Only mark the channel as checked when every download succeeded; otherwise
     # retry on the next sync cycle instead of waiting a full check interval.
     if not failed_downloads:
-        try:
-            last_check_file.write_text(str(current_time))
-        except Exception as e:
-            job_logger.error(f"Error writing last check file for {channel.id}: {e}")
+        write_last_check(channel.id, current_time)
     else:
         job_logger.warning(f"Skipped updating last check for {channel.id} due to failed downloads; will retry next sync.")
 

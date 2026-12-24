@@ -96,8 +96,8 @@ function makeLocalRangeFetcher(audioPath) {
   // per-call and never keep the whole file resident, to stay friendly to the
   // 1 GB target box.
   const fetchFn = (offset, length) => {
-    const start = Math.max(0, offset | 0);
-    const end = Math.min(start + Math.max(0, length | 0), totalLen);
+    const start = Math.max(0, Math.floor(offset));
+    const end = Math.min(start + Math.max(0, Math.floor(length)), totalLen);
     const n = Math.max(0, end - start);
     const arr = new Uint8Array(n);
     const read = n === 0 ? 0 : fs.readSync(fd, arr, 0, n, start);

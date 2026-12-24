@@ -57,7 +57,16 @@ def update_ytdlp():
     job_logger.info("Updating yt-dlp, yt-dlp-ejs, and gallery-dl using pip...")
     cmd = [sys.executable, "-m", "pip", "install", "-U", "yt-dlp", "yt-dlp-ejs", "gallery-dl"]
     
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError("pip install timed out after 600s") from e
     job_logger.info(result.stdout)
     
     if result.returncode != 0:

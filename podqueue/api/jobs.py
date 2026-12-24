@@ -12,6 +12,17 @@ from podqueue.core.rss import run_rss_job
 router = APIRouter(prefix="/api")
 logger = logging.getLogger("podqueue")
 
+# Retain references to fire-and-forget tasks so they are not garbage-collected early.
+_background_tasks: set[asyncio.Task] = set()
+_SSE_INITIAL_TAIL_BYTES = 64 * 1024  # 64 KB
+
+
+def _spawn_job(job_name: str, sync_func, **kwargs) -> None:
+    task = asyncio.create_task(run_job_safely(job_name, sync_func, **kwargs))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
 class DownloadTriggerRequest(BaseModel):
     force: bool = False
 
@@ -21,19 +32,19 @@ async def trigger_download(request: Request, data: DownloadTriggerRequest = None
     force = data.force if data else False
     
     # Run in background task
-    asyncio.create_task(run_job_safely("Sync", sync_pipeline, force=force))
+    _spawn_job("Sync", sync_pipeline, force=force)
     return {"status": "ok", "message": "Download and RSS sync job triggered."}
 
 @router.post("/jobs/rss")
 async def trigger_rss(request: Request):
     require_auth(request)
-    asyncio.create_task(run_job_safely("RSS Generation", run_rss_job))
+    _spawn_job("RSS Generation", run_rss_job)
     return {"status": "ok", "message": "RSS generation job triggered."}
 
 @router.post("/jobs/update-ytdlp")
 async def trigger_update(request: Request):
     require_auth(request)
-    asyncio.create_task(run_job_safely("Update yt-dlp", update_ytdlp))
+    _spawn_job("Update yt-dlp", update_ytdlp)
     return {"status": "ok", "message": "yt-dlp update job triggered."}
 
 @router.get("/jobs/status")
@@ -54,7 +65,7 @@ async def stream_logs(request: Request):
     async def log_generator():
         log_file_path = settings.LOGS_DIR / "last_job.log"
         last_id = request.headers.get("last-event-id")
-        offset = 0
+        offset = None
         
         if last_id and last_id.isdigit():
             offset = int(last_id)
@@ -71,7 +82,14 @@ async def stream_logs(request: Request):
                 # Open with ignore to handle any weird encoding issues gracefully
                 with open(log_file_path, "r", encoding="utf-8", errors="ignore") as f:
                     file_size = os.path.getsize(log_file_path)
-                    if offset > file_size:
+                    if offset is None:
+                        if file_size > _SSE_INITIAL_TAIL_BYTES:
+                            f.seek(file_size - _SSE_INITIAL_TAIL_BYTES)
+                            f.readline()  # discard partial first line
+                            offset = f.tell()
+                        else:
+                            offset = 0
+                    elif offset > file_size:
                         # File rotated/truncated
                         offset = 0
                         

@@ -39,10 +39,15 @@ def _node_binary() -> Optional[str]:
     )
 
 
-def resolve_timeout(audio_path: Path, configured: Optional[int] = None) -> int:
+def resolve_timeout(
+    audio_path: Path,
+    configured: Optional[int] = None,
+    duration: Optional[float] = None,
+) -> int:
     """Wall-clock budget for one alignment, scaled to the file's length."""
     base = configured or settings.CASTRIA_ALIGN_TIMEOUT_SECONDS
-    duration = get_audio_duration_seconds(audio_path)
+    if duration is None:
+        duration = get_audio_duration_seconds(audio_path)
     if duration:
         base = max(base, int(duration * ALIGN_TIMEOUT_PER_AUDIO_SECOND))
     return base
@@ -139,6 +144,7 @@ def run_aligner_chunked(
     show_fingerprint_b64: str,
     chunk_seconds: Optional[int] = None,
     node_bin: Optional[str] = None,
+    duration: Optional[float] = None,
 ) -> List[Tuple[float, float]]:
     """Align a file longer than the engine's single-pass ceiling, in pieces.
 
@@ -167,14 +173,15 @@ def run_aligner_chunked(
             part_duration = get_audio_duration_seconds(part)
             if part_duration <= 0:
                 raise AlignerError(f"could not read duration of alignment chunk {index}")
-            part_gaps = run_aligner(part, show_fingerprint_b64, node_bin=node_bin)
+            part_gaps = run_aligner(part, show_fingerprint_b64, node_bin=node_bin, duration=part_duration)
             job_logger.info(
                 f"  alignment chunk {index}/{len(parts)} @ {offset:.0f}s: {len(part_gaps)} gap(s)"
             )
             gaps.extend((start + offset, end + offset) for start, end in part_gaps)
             offset += part_duration
 
-    return merge_ranges(bridge_ranges(gaps), get_audio_duration_seconds(audio_path) or None)
+    total_duration = duration if duration is not None else get_audio_duration_seconds(audio_path)
+    return merge_ranges(bridge_ranges(gaps), total_duration or None)
 
 
 def aligner_available() -> bool:
@@ -188,6 +195,7 @@ def run_aligner(
     show_fingerprint_b64: str,
     node_bin: Optional[str] = None,
     timeout: Optional[int] = None,
+    duration: Optional[float] = None,
 ) -> List[Tuple[float, float]]:
     """Return the ad gaps (in seconds, relative to ``audio_path``).
 
@@ -212,7 +220,7 @@ def run_aligner(
         raise AlignerError("empty show fingerprint")
 
     if timeout is None:
-        timeout = resolve_timeout(audio_path)
+        timeout = resolve_timeout(audio_path, duration=duration)
 
     fp_file = None
     try:

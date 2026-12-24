@@ -8,12 +8,43 @@ from pathlib import Path
 from typing import List
 from podqueue.config import settings
 from podqueue.core.channels import Channel, load_channels_sync
-from podqueue.utils.media import get_episode_sort_key
+from podqueue.utils.media import get_episode_sort_key, list_audio_files, TEMP_AUDIO_EXTENSIONS
 from podqueue.core.pawchive import is_pawchive_url, run_pawchive_download
 from podqueue.core.castria import is_castria_url, run_castria_download
 
 logger = logging.getLogger("podqueue")
 job_logger = logging.getLogger("podqueue_job")
+
+
+def is_check_due(channel: Channel, current_time: int, force: bool = False) -> bool:
+    """Return True when the channel should be synced now, logging if skipped."""
+    if force:
+        return True
+    last_check_file = settings.STATE_DIR / f"{channel.id}.last_check"
+    if not last_check_file.exists():
+        return True
+    try:
+        last_check_str = last_check_file.read_text().strip()
+        if last_check_str.isdigit():
+            last_check_time = int(last_check_str)
+            next_check_time = last_check_time + (channel.check_interval_hours * 3600)
+            if current_time < next_check_time:
+                remaining_minutes = (next_check_time - current_time + 59) // 60
+                job_logger.info(f"Skipping {channel.id}. Next check in about {remaining_minutes} minute(s).")
+                return False
+    except Exception as e:
+        job_logger.error(f"Error reading last check file for {channel.id}: {e}")
+    return True
+
+
+def write_last_check(channel_id: str, timestamp: int) -> None:
+    """Persist the last successful sync timestamp for a channel."""
+    try:
+        settings.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        (settings.STATE_DIR / f"{channel_id}.last_check").write_text(str(timestamp))
+    except Exception as e:
+        job_logger.error(f"Error writing last check file for {channel_id}: {e}")
+
 
 def get_valid_cookies_file() -> str | None:
     path = settings.COOKIES_FILE
@@ -108,15 +139,12 @@ def resolve_channel_url(url: str, cookies_file: Path = None) -> str:
         
     return resolved
 
-def cleanup_old_episodes(download_dir: Path, archive_file: Path, limit: int):
-    """Delete old episodes exceeding the limit, sorting by YouTube upload date (newest first)"""
+def cleanup_old_episodes(download_dir: Path, archive_file: Path, limit: int, archive_prefix: str = "youtube"):
+    """Delete old episodes exceeding the limit, sorting by publish timestamp/upload date (newest first)"""
     audio_files = sorted(
-        [
-            f for f in (list(download_dir.glob("*.m4a")) + list(download_dir.glob("*.mp3")))
-            if f.is_file() and not f.name.endswith(".info.json") and ".temp." not in f.name and ".part" not in f.name
-        ],
+        list_audio_files(download_dir),
         key=get_episode_sort_key,
-        reverse=True
+        reverse=True,
     )
     audio_count = len(audio_files)
     job_logger.info(f"[{download_dir.name}] Found {audio_count} audio files, limit is {limit}")
@@ -141,10 +169,10 @@ def cleanup_old_episodes(download_dir: Path, archive_file: Path, limit: int):
             except Exception as e:
                 job_logger.error(f"Error deleting audio file {file_path}: {e}")
                 
-            # Write the pruned video ID to the archive file to prevent yt-dlp
+            # Write the pruned video ID to the archive file to prevent re-download
             try:
                 with open(archive_file, "a", encoding="utf-8") as f:
-                    f.write(f"youtube {video_id}\n")
+                    f.write(f"{archive_prefix} {video_id}\n")
                 job_logger.info(f"[{download_dir.name}] Wrote {video_id} to archive to prevent re-download.")
             except Exception as e:
                 job_logger.error(f"Error writing {video_id} to archive file: {e}")
@@ -152,7 +180,8 @@ def cleanup_old_episodes(download_dir: Path, archive_file: Path, limit: int):
 def cleanup_leftovers(download_dir: Path):
     """Clean up leftover temp files"""
     job_logger.info(f"[{download_dir.name}] Cleaning up leftover temp and mp4 files...")
-    for ext in ("*.mp4", "*.temp.mp4", "*.part", "*.ytdl", "*.temp.m4a", "*.temp.mp3", "*.work.mp3", "*.cut.mp3"):
+    patterns = ("*.mp4", "*.temp.mp4", "*.part", "*.ytdl", *TEMP_AUDIO_EXTENSIONS, "*.work.mp3", "*.cut.mp3")
+    for ext in patterns:
         for f in download_dir.glob(ext):
             if f.is_file() and not f.name.endswith(".info.json"):
                 try:
@@ -188,21 +217,9 @@ def run_download_job(force: bool = False):
             continue
             
         # Check interval
-        last_check_file = settings.STATE_DIR / f"{channel.id}.last_check"
         current_time = int(time.time())
-        
-        if not force and last_check_file.exists():
-            try:
-                last_check_str = last_check_file.read_text().strip()
-                if last_check_str.isdigit():
-                    last_check_time = int(last_check_str)
-                    next_check_time = last_check_time + (channel.check_interval_hours * 3600)
-                    if current_time < next_check_time:
-                        remaining_minutes = (next_check_time - current_time + 59) // 60
-                        job_logger.info(f"Skipping {channel.id}. Next check in about {remaining_minutes} minute(s).")
-                        continue
-            except Exception as e:
-                job_logger.error(f"Error reading last check file for {channel.id}: {e}")
+        if not is_check_due(channel, current_time, force=force):
+            continue
 
         # Directory setup
         download_dir = settings.DOWNLOADS_DIR / channel.id
@@ -226,6 +243,10 @@ def run_download_job(force: bool = False):
             except Exception as e:
                 job_logger.error(f"Error reading archive file: {e}")
 
+        # Resolve @username URL BEFORE opening the flat YoutubeDL instance so
+        # two YoutubeDL contexts are never live in memory at the same time.
+        resolved_url = resolve_channel_url(channel.url)
+
         # Flat extraction pre-pass
         playlist_scan_limit = max(20, channel.limit * 5)
         job_logger.info(f"Scanning playlist (limit {playlist_scan_limit})...")
@@ -239,11 +260,10 @@ def run_download_job(force: bool = False):
             'proxy': settings.YTDLP_PROXY,
         }
         
+        sync_failed = False
         new_videos = []
         with yt_dlp.YoutubeDL(flat_opts) as ydl:
             try:
-                # If URL is an @username URL, resolve it first
-                resolved_url = resolve_channel_url(channel.url)  # Uses get_valid_cookies_file() for default cookies
                 info = ydl.extract_info(resolved_url, download=False)
                 
                 if info:
@@ -258,16 +278,8 @@ def run_download_job(force: bool = False):
                         video_id = entry.get('id')
                         video_url = entry.get('url') or entry.get('webpage_url') or f"https://www.youtube.com/watch?v={video_id}"
                         
-                        # Filter Shorts out based on URL or title
-                        title = (entry.get('title') or '').lower()
-                        is_short = False
+                        # Filter Shorts out based on URL
                         if video_url and '/shorts/' in video_url:
-                            is_short = True
-                        if '#shorts' in title or 'shorts' in title:
-                            # Might be a short, but let's trust URL more.
-                            pass
-                            
-                        if is_short:
                             continue
                             
                         valid_count += 1
@@ -277,6 +289,7 @@ def run_download_job(force: bool = False):
                         if video_id and video_id not in archive_set:
                             new_videos.append((video_id, video_url))
             except Exception as e:
+                sync_failed = True
                 job_logger.error(f"Error scanning playlist for {channel.id}: {e}")
 
         # Download new videos one by one (only download up to the channel limit)
@@ -312,7 +325,7 @@ def run_download_job(force: bool = False):
                     if sb_val in (True, 'true', '1', 'yes', 'on'):
                         categories = ['sponsor', 'intro', 'outro', 'selfpromo', 'preview', 'filler', 'interaction', 'music_offtopic', 'hook']
                     elif isinstance(sb_val, str):
-                        categories = [c.strip() for c in sb_val.split(',')]
+                        categories = [c.strip() for c in sb_val.split(',') if c.strip()]
                     else:
                         categories = ['sponsor']
 
@@ -326,22 +339,25 @@ def run_download_job(force: bool = False):
                         'remove_sponsor_segments': set(categories),
                     })
 
+                ytdlp_progress_hook.last_percent = -20
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     try:
-                        # Extract and download
                         ydl.download([video_url])
                     except Exception as e:
+                        sync_failed = True
                         job_logger.error(f"Error downloading {video_id}: {e}")
+                    finally:
+                        ytdlp_progress_hook.last_percent = -20
                         
         # Clean up AFTER download
         cleanup_old_episodes(download_dir, archive_file, channel.limit)
         cleanup_leftovers(download_dir)
         
-        # Write last check time
-        try:
-            last_check_file.write_text(str(current_time))
-        except Exception as e:
-            job_logger.error(f"Error writing last check file for {channel.id}: {e}")
+        # Only mark the channel checked when the scan and all downloads succeeded.
+        if not sync_failed:
+            write_last_check(channel.id, current_time)
+        else:
+            job_logger.warning(f"Skipped updating last check for {channel.id} due to errors; will retry next sync.")
             
         job_logger.info(f"--- Finished processing: {channel.id} ---")
         

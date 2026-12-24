@@ -57,6 +57,7 @@ from podqueue.utils.media import (
     get_audio_duration,
     get_audio_duration_seconds,
     merge_ranges,
+    strip_html_tags,
 )
 
 logger = logging.getLogger("podqueue")
@@ -262,13 +263,7 @@ class CastriaClient:
 # --------------------------------------------------------------------------- #
 
 def _strip_html(text: str) -> str:
-    if not text:
-        return ""
-    text = re.sub(r"</?p\s*[^>]*>", "\n", text)
-    text = re.sub(r"<br\s*/?>", "\n", text)
-    text = re.sub(r"<[^>]+>", "", text)
-    text = re.sub(r"\n{2,}", "\n", text)
-    return text.strip()
+    return strip_html_tags(text)
 
 
 def _parse_pubdate(value: Any) -> Optional[datetime.datetime]:
@@ -306,7 +301,7 @@ def _read_archive(archive_file: Path) -> set:
         with open(archive_file, "r", encoding="utf-8") as f:
             for line in f:
                 parts = line.strip().split(" ")
-                # "youtube" lines are written by cleanup_old_episodes when it prunes.
+                # "youtube" lines are written by older cleanup_old_episodes calls.
                 if len(parts) >= 2 and parts[0] in ("castria", "youtube"):
                     ids.add(parts[1])
     except OSError as e:
@@ -371,6 +366,7 @@ def _download_file(url: str, temp_path: Path, headers: Dict[str, str], max_retri
         else:
             job_logger.info(f"Starting download (attempt {attempt}/{max_retries})...")
 
+        response = None
         try:
             response = requests.get(url, headers=headers_copy, stream=True, timeout=30)
             if downloaded_bytes > 0:
@@ -382,6 +378,7 @@ def _download_file(url: str, temp_path: Path, headers: Dict[str, str], max_retri
                     job_logger.warning(f"Server rejected Range request with {response.status_code}; restarting.")
                     temp_path.unlink(missing_ok=True)
                     downloaded_bytes = 0
+                    response.close()
                     response = requests.get(url, headers=headers, stream=True, timeout=30)
 
             response.raise_for_status()
@@ -397,6 +394,12 @@ def _download_file(url: str, temp_path: Path, headers: Dict[str, str], max_retri
             if attempt >= max_retries:
                 return False
             time.sleep(min(30, 2 ** attempt))
+        finally:
+            if response is not None:
+                try:
+                    response.close()
+                except Exception:
+                    pass
     return False
 
 
@@ -408,7 +411,10 @@ def _episode_ready(episode: dict) -> bool:
 
 
 def _resolve_gaps(
-    client: CastriaClient, episode: dict, audio_path: Path
+    client: CastriaClient,
+    episode: dict,
+    audio_path: Path,
+    duration: Optional[float] = None,
 ) -> Tuple[List[Tuple[float, float]], str, Dict[str, Any]]:
     """Return ``(gaps, source, meta)`` where source is one of
     ``skipplan|alignment|adSegments|too-long|failed|none``.
@@ -437,7 +443,8 @@ def _resolve_gaps(
     # 2. run Castria's own aligner against the show fingerprint. The engine caps
     #    a single fingerprint session at 7200s of decoded audio ("bug-543"), so
     #    longer files are split into chunks and the gaps stitched back together.
-    duration = get_audio_duration_seconds(audio_path)
+    if duration is None:
+        duration = get_audio_duration_seconds(audio_path)
     too_long = exceeds_align_ceiling(duration)
     if settings.CASTRIA_ALIGN_ENABLED and episode.get("showFingerprintAvailable"):
         if too_long and not settings.CASTRIA_ALIGN_CHUNKING_ENABLED:
@@ -454,9 +461,9 @@ def _resolve_gaps(
                 fingerprint = client.get_fingerprint(ep_id)
                 if fingerprint:
                     if chunks > 1:
-                        gaps = run_aligner_chunked(audio_path, fingerprint)
+                        gaps = run_aligner_chunked(audio_path, fingerprint, duration=duration)
                     else:
-                        gaps = run_aligner(audio_path, fingerprint)
+                        gaps = run_aligner(audio_path, fingerprint, duration=duration)
                     job_logger.info(
                         f"[{ep_id}] Alignment produced {len(gaps)} gap(s)"
                         + (f" (in {chunks} chunks)" if chunks > 1 else "")
@@ -579,7 +586,7 @@ def _cache_channel_artwork(channel_id: str, subscription: dict, client: CastriaC
                 pass
 
 
-def _process_episode(client: CastriaClient, channel: Channel, episode: dict, download_dir: Path, archive_file: Path) -> None:
+def _process_episode(client: CastriaClient, channel: Channel, episode: dict, download_dir: Path, archive_file: Path) -> bool:
     ep_id = episode["id"]
     temp_path = download_dir / f"{ep_id}.temp.mp3"
     work_path = download_dir / f"{ep_id}.work.mp3"
@@ -590,7 +597,7 @@ def _process_episode(client: CastriaClient, channel: Channel, episode: dict, dow
     try:
         if not _episode_ready(episode):
             job_logger.info(f"[{ep_id}] Castria has not finished analysing this episode yet; will retry next run.")
-            return
+            return True
 
         # If a prior run aborted mid-processing, dest_path may exist without info.json.
         # Recover it into temp_path so _download_file can resume or verify it.
@@ -603,19 +610,21 @@ def _process_episode(client: CastriaClient, channel: Channel, episode: dict, dow
         job_logger.info(f"[{ep_id}] Downloading '{episode.get('title')}'...")
         if not _download_file(episode["audioUrl"], temp_path, _download_headers()):
             job_logger.error(f"[{ep_id}] Download failed")
-            return
+            return False
         temp_path.replace(work_path)
         original_bytes = work_path.stat().st_size
 
-        gaps, source, meta = _resolve_gaps(client, episode, work_path)
+        # Probe source audio duration once and reuse across gap resolution & cutting.
+        work_duration = get_audio_duration_seconds(work_path)
+        gaps, source, meta = _resolve_gaps(client, episode, work_path, duration=work_duration)
         removed_seconds = 0.0
         final_audio = work_path
         if gaps:
-            removed_seconds = sum(e - s for s, e in merge_ranges(gaps, get_audio_duration_seconds(work_path)))
+            removed_seconds = sum(e - s for s, e in merge_ranges(gaps, work_duration))
             job_logger.info(
                 f"[{ep_id}] Removing {len(gaps)} ad range(s) (~{removed_seconds:.0f}s) via {source}"
             )
-            if cut_audio_segments(work_path, cut_path, gaps):
+            if cut_audio_segments(work_path, cut_path, gaps, duration=work_duration):
                 final_audio = cut_path
             else:
                 if cut_path.exists():
@@ -632,7 +641,7 @@ def _process_episode(client: CastriaClient, channel: Channel, episode: dict, dow
         else:
             job_logger.info(f"[{ep_id}] No ad gaps found ({source}); publishing unchanged")
 
-        duration = get_audio_duration(final_audio)
+        duration = get_audio_duration(final_audio) if final_audio != work_path else int(work_duration)
         _write_info_json(
             download_dir, episode, channel, duration, gaps, source,
             removed_seconds, original_bytes, align_chunks=meta.get("alignChunks"),
@@ -646,6 +655,7 @@ def _process_episode(client: CastriaClient, channel: Channel, episode: dict, dow
             fh.write(f"castria {ep_id}\n")
 
         job_logger.info(f"[{ep_id}] Done -> {dest_path.name} ({duration}s, -{removed_seconds:.0f}s ads)")
+        return True
     except Exception as e:  # noqa: BLE001 - one bad episode must not abort the run
         job_logger.error(f"Error processing Castria episode {ep_id}: {e}")
         for path in (temp_path, work_path, cut_path):
@@ -653,10 +663,17 @@ def _process_episode(client: CastriaClient, channel: Channel, episode: dict, dow
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
+        return False
+
+
+def _episode_sort_ts(episode: dict) -> float:
+    parsed = _parse_pubdate(episode.get("pubDate"))
+    return parsed.timestamp() if parsed is not None else 0.0
+
 
 def run_castria_download(channel: Channel, force: bool = False) -> None:
     """Sync one ``castria:`` channel into PodQueue's downloads/feeds."""
-    from podqueue.core.downloader import cleanup_old_episodes, cleanup_leftovers
+    from podqueue.core.downloader import cleanup_old_episodes, cleanup_leftovers, is_check_due, write_last_check
 
     job_logger.info(f"Starting Castria podcast sync for {channel.id}...")
 
@@ -667,81 +684,80 @@ def run_castria_download(channel: Channel, force: bool = False) -> None:
         )
         return
 
-    # interval check (mirrors pawchive)
-    last_check_file = settings.STATE_DIR / f"{channel.id}.last_check"
+    # interval check (shared across sources)
     current_time = int(time.time())
-    if not force and last_check_file.exists():
-        try:
-            last_check_str = last_check_file.read_text().strip()
-            if last_check_str.isdigit():
-                next_check_time = int(last_check_str) + (channel.check_interval_hours * 3600)
-                if current_time < next_check_time:
-                    remaining = (next_check_time - current_time + 59) // 60
-                    job_logger.info(f"Skipping {channel.id}. Next check in about {remaining} minute(s).")
-                    return
-        except OSError as e:
-            job_logger.error(f"Error reading last check file for {channel.id}: {e}")
+    if not is_check_due(channel, current_time, force=force):
+        return
 
     download_dir = settings.DOWNLOADS_DIR / channel.id
     download_dir.mkdir(parents=True, exist_ok=True)
     archive_file = download_dir / "archive.txt"
     cleanup_leftovers(download_dir)
-    cleanup_old_episodes(download_dir, archive_file, channel.limit)
+    cleanup_old_episodes(download_dir, archive_file, channel.limit, archive_prefix="castria")
     archive_set = _read_archive(archive_file)
 
+    failed_episodes = False
     client = CastriaClient()
     try:
-        kind, value = parse_castria_target(channel.url)
-        subscription = client.resolve_subscription(kind, value)
-    except ValueError as e:
-        job_logger.error(f"Invalid Castria channel url '{channel.url}': {e}")
-        return
-    except CastriaError as e:
-        job_logger.error(f"Castria auth/API error for {channel.id}: {e}")
-        return
+        try:
+            kind, value = parse_castria_target(channel.url)
+            subscription = client.resolve_subscription(kind, value)
+        except ValueError as e:
+            job_logger.error(f"Invalid Castria channel url '{channel.url}': {e}")
+            return
+        except CastriaError as e:
+            job_logger.error(f"Castria auth/API error for {channel.id}: {e}")
+            return
 
-    if not subscription:
-        job_logger.error(
-            f"No Castria subscription matched '{channel.url}' for {channel.id}. "
-            "Add the show in the Castria app first."
-        )
-        return
+        if not subscription:
+            job_logger.error(
+                f"No Castria subscription matched '{channel.url}' for {channel.id}. "
+                "Add the show in the Castria app first."
+            )
+            return
 
-    job_logger.info(f"Castria channel {channel.id} -> '{subscription.get('title')}' ({subscription.get('id')})")
-    _cache_channel_artwork(channel.id, subscription, client)
+        job_logger.info(f"Castria channel {channel.id} -> '{subscription.get('title')}' ({subscription.get('id')})")
+        _cache_channel_artwork(channel.id, subscription, client)
 
-    try:
-        episodes = client.get_episodes(subscription["id"], page_size=max(20, channel.limit * 5))
-    except CastriaError as e:
-        job_logger.error(f"Could not list episodes for {subscription.get('id')}: {e}")
-        return
+        try:
+            episodes = client.get_episodes(subscription["id"], page_size=max(20, channel.limit * 5))
+        except CastriaError as e:
+            job_logger.error(f"Could not list episodes for {subscription.get('id')}: {e}")
+            return
 
-    episodes.sort(key=lambda e: str(e.get("pubDate") or ""), reverse=True)
-    def _is_episode_done(ep_id: str) -> bool:
-        if not ep_id:
-            return False
-        if ep_id in archive_set:
-            return True
-        return (download_dir / f"{ep_id}.mp3").exists() and (download_dir / f"{ep_id}.info.json").exists()
+        episodes.sort(key=_episode_sort_ts, reverse=True)
 
-    pending = [
-        e for e in episodes
-        if not _is_episode_done(e.get("id"))
-    ][:channel.limit]
+        def _is_episode_done(ep_id: str) -> bool:
+            if not ep_id:
+                return False
+            if ep_id in archive_set:
+                return True
+            return (download_dir / f"{ep_id}.mp3").exists() and (download_dir / f"{ep_id}.info.json").exists()
 
-    if pending:
-        job_logger.info(f"Found {len(pending)} new episode(s) to process (limit {channel.limit}).")
-        for episode in pending:
-            _process_episode(client, channel, episode, download_dir, archive_file)
-    else:
-        job_logger.info("No new Castria episodes.")
+        # Only consider the newest channel.limit episodes so older items aren't
+        # downloaded/aligned only to be immediately pruned.
+        pending = [
+            e for e in episodes[:channel.limit]
+            if not _is_episode_done(e.get("id"))
+        ]
+
+        if pending:
+            job_logger.info(f"Found {len(pending)} new episode(s) to process (limit {channel.limit}).")
+            for episode in pending:
+                if not _process_episode(client, channel, episode, download_dir, archive_file):
+                    failed_episodes = True
+        else:
+            job_logger.info("No new Castria episodes.")
+    finally:
+        if hasattr(client, "close"):
+            client.close()
 
     cleanup_leftovers(download_dir)
-    cleanup_old_episodes(download_dir, archive_file, channel.limit)
+    cleanup_old_episodes(download_dir, archive_file, channel.limit, archive_prefix="castria")
 
-    try:
-        last_check_file.write_text(str(current_time))
-    except OSError as e:
-        job_logger.error(f"Error writing last check file for {channel.id}: {e}")
+    if not failed_episodes:
+        write_last_check(channel.id, current_time)
+    else:
+        job_logger.warning(f"Skipped updating last check for {channel.id} due to failed episode(s); will retry next sync.")
 
     job_logger.info(f"Finished Castria sync for {channel.id}.")
