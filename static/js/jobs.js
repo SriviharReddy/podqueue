@@ -13,40 +13,49 @@ const clearLogsBtn = document.getElementById('clear-logs-btn');
 
 let eventSource = null;
 let statusPollInterval = null;
+let jobsInitialized = false;
+let pendingLogLines = [];
+let logFlushScheduled = false;
+const MAX_LOG_LINES = 500;
 
 export function initJobs() {
-    runSyncBtn.addEventListener('click', async () => {
-        try {
-            await API.triggerDownload(true);
-            updateJobsStatus();
-        } catch (e) {
-            alert(`Failed to trigger download: ${e.message}`);
-        }
-    });
+    if (!jobsInitialized) {
+        jobsInitialized = true;
 
-    runRssBtn.addEventListener('click', async () => {
-        try {
-            await API.triggerRss();
-            updateJobsStatus();
-        } catch (e) {
-            alert(`Failed to trigger RSS: ${e.message}`);
-        }
-    });
-
-    updateYtdlpBtn.addEventListener('click', async () => {
-        if (confirm('This will update upstream tools (yt-dlp and gallery-dl) and restart the backend. Connection will drop momentarily. Proceed?')) {
+        runSyncBtn.addEventListener('click', async () => {
             try {
-                await API.triggerUpdateYtdlp();
+                await API.triggerDownload(true);
                 updateJobsStatus();
             } catch (e) {
-                alert(`Failed to trigger update: ${e.message}`);
+                alert(`Failed to trigger download: ${e.message}`);
             }
-        }
-    });
+        });
 
-    clearLogsBtn.addEventListener('click', () => {
-        logConsole.textContent = '';
-    });
+        runRssBtn.addEventListener('click', async () => {
+            try {
+                await API.triggerRss();
+                updateJobsStatus();
+            } catch (e) {
+                alert(`Failed to trigger RSS: ${e.message}`);
+            }
+        });
+
+        updateYtdlpBtn.addEventListener('click', async () => {
+            if (confirm('This will update upstream tools (yt-dlp and gallery-dl) and restart the backend. Connection will drop momentarily. Proceed?')) {
+                try {
+                    await API.triggerUpdateYtdlp();
+                    updateJobsStatus();
+                } catch (e) {
+                    alert(`Failed to trigger update: ${e.message}`);
+                }
+            }
+        });
+
+        clearLogsBtn.addEventListener('click', () => {
+            pendingLogLines = [];
+            logConsole.textContent = '';
+        });
+    }
 
     // Start logs stream
     startLogsStream();
@@ -55,6 +64,19 @@ export function initJobs() {
     if (statusPollInterval) clearInterval(statusPollInterval);
     statusPollInterval = setInterval(updateJobsStatus, 3000);
     updateJobsStatus();
+}
+
+export function stopJobs() {
+    if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+    }
+    if (statusPollInterval) {
+        clearInterval(statusPollInterval);
+        statusPollInterval = null;
+    }
+    pendingLogLines = [];
+    logFlushScheduled = false;
 }
 
 function startLogsStream() {
@@ -78,12 +100,11 @@ function startLogsStream() {
     };
 
     eventSource.onmessage = (event) => {
-        const line = event.data;
-        appendLogLine(line);
+        enqueueLogLine(event.data);
     };
 }
 
-function appendLogLine(line) {
+function createLogSpan(line) {
     const span = document.createElement('span');
     span.textContent = line + '\n';
 
@@ -96,14 +117,37 @@ function appendLogLine(line) {
     } else {
         span.className = 'info';
     }
+    return span;
+}
 
-    logConsole.appendChild(span);
-    
-    // Limit log display lines to prevent browser slowdown (keep last 500 lines)
-    if (logConsole.childNodes.length > 500) {
+function enqueueLogLine(line) {
+    pendingLogLines.push(line);
+    if (pendingLogLines.length > MAX_LOG_LINES) {
+        pendingLogLines = pendingLogLines.slice(-MAX_LOG_LINES);
+    }
+    if (!logFlushScheduled) {
+        logFlushScheduled = true;
+        requestAnimationFrame(flushLogLines);
+    }
+}
+
+function flushLogLines() {
+    logFlushScheduled = false;
+    if (!pendingLogLines.length) return;
+
+    const batch = pendingLogLines;
+    pendingLogLines = [];
+
+    const fragment = document.createDocumentFragment();
+    for (const line of batch) {
+        fragment.appendChild(createLogSpan(line));
+    }
+    logConsole.appendChild(fragment);
+
+    while (logConsole.childNodes.length > MAX_LOG_LINES) {
         logConsole.removeChild(logConsole.firstChild);
     }
-    
+
     logConsole.scrollTop = logConsole.scrollHeight;
 }
 

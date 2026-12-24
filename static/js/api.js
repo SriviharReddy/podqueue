@@ -64,14 +64,14 @@ export const API = {
     },
     
     async updateChannel(id, limit, sponsorblock, check_interval_hours) {
-        return await request(`/api/channels/${id}`, {
+        return await request(`/api/channels/${encodeURIComponent(id)}`, {
             method: 'PUT',
             body: JSON.stringify({ limit, sponsorblock, check_interval_hours }),
         });
     },
     
     async deleteChannel(id) {
-        return await request(`/api/channels/${id}`, {
+        return await request(`/api/channels/${encodeURIComponent(id)}`, {
             method: 'DELETE',
         });
     },
@@ -80,7 +80,7 @@ export const API = {
         const formData = new FormData();
         formData.append('file', file);
         
-        const response = await fetch(`/api/channels/${id}/artwork`, {
+        const response = await fetch(`/api/channels/${encodeURIComponent(id)}/artwork`, {
             method: 'POST',
             body: formData,
         });

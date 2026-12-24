@@ -17,10 +17,19 @@ function isCastriaUrl(url) {
     return typeof url === 'string' && url.toLowerCase().startsWith('castria:');
 }
 
-function escapeHtml(value) {
+export function escapeHtml(value) {
     return String(value ?? '').replace(/[&<>"']/g, ch => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
     }[ch]));
+}
+
+export function safeHttpUrl(url) {
+    if (typeof url !== 'string') return '#';
+    const trimmed = url.trim();
+    if (/^https?:\/\//i.test(trimmed)) {
+        return trimmed;
+    }
+    return '#';
 }
 
 function toFeedId(title) {
@@ -34,7 +43,13 @@ function resetCastriaPicker() {
     castriaSelect.disabled = true;
 }
 
+let channelsInitialized = false;
+let editingSponsorblockValue = false;
+
 export function initChannels() {
+    if (channelsInitialized) return;
+    channelsInitialized = true;
+
     addChannelBtn.addEventListener('click', () => {
         addChannelForm.reset();
         resetCastriaPicker();
@@ -78,9 +93,9 @@ export function initChannels() {
         e.preventDefault();
         const id = document.getElementById('add-chan-id').value.trim();
         const url = document.getElementById('add-chan-url').value.trim();
-        const limit = parseInt(document.getElementById('add-chan-limit').value);
+        const limit = parseInt(document.getElementById('add-chan-limit').value, 10);
         const sponsorblock = document.getElementById('add-chan-sponsorblock').checked;
-        const interval = parseInt(document.getElementById('add-chan-interval').value);
+        const interval = parseInt(document.getElementById('add-chan-interval').value, 10);
         
         try {
             await API.createChannel(id, url, limit, sponsorblock, interval);
@@ -94,9 +109,13 @@ export function initChannels() {
     editChannelForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         const id = document.getElementById('edit-chan-id').value;
-        const limit = parseInt(document.getElementById('edit-chan-limit').value);
-        const sponsorblock = document.getElementById('edit-chan-sponsorblock').checked;
-        const interval = parseInt(document.getElementById('edit-chan-interval').value);
+        const limit = parseInt(document.getElementById('edit-chan-limit').value, 10);
+        const sponsorblockChecked = document.getElementById('edit-chan-sponsorblock').checked;
+        // Preserve custom comma-separated SponsorBlock categories if still enabled.
+        const sponsorblock = sponsorblockChecked
+            ? (typeof editingSponsorblockValue === 'string' && editingSponsorblockValue ? editingSponsorblockValue : true)
+            : false;
+        const interval = parseInt(document.getElementById('edit-chan-interval').value, 10);
         
         try {
             await API.updateChannel(id, limit, sponsorblock, interval);
@@ -130,7 +149,7 @@ export function initChannels() {
             await API.uploadArtwork(id, file);
             artworkStatus.textContent = 'Artwork uploaded successfully!';
             artworkStatus.style.color = 'var(--success-color)';
-            artworkPreview.src = `/artwork/${id}.jpg?t=${Date.now()}`;
+            artworkPreview.src = `/artwork/${encodeURIComponent(id)}.jpg?t=${Date.now()}`;
             loadChannelsList();
         } catch (err) {
             artworkStatus.textContent = `Upload failed: ${err.message}`;
@@ -167,31 +186,39 @@ export async function loadChannelsList() {
             const isCastria = isCastriaUrl(c.url);
             const isPawchive = c.url && c.url.toLowerCase().includes('pawchive.');
             const icon = isCastria ? '🎧' : isPawchive ? '📻' : '📺';
+            const safeUrl = escapeHtml(safeHttpUrl(c.url));
+            const escapedUrl = escapeHtml(c.url);
+            const escapedId = escapeHtml(c.id);
+            const escapedSponsorblock = escapeHtml(c.sponsorblock);
+            const sbEnabled = Boolean(c.sponsorblock) && c.sponsorblock !== 'false';
+            const sbLabel = typeof c.sponsorblock === 'string' && c.sponsorblock && c.sponsorblock !== 'true' && c.sponsorblock !== 'false'
+                ? `Custom (${escapeHtml(c.sponsorblock)})`
+                : (sbEnabled ? 'Remove Sponsors' : 'Disabled');
 
             const sourceMeta = isCastria
                 ? `<span style="word-break: break-all;"><strong>Source:</strong> Castria · <code>${escapeHtml(c.url.replace(/^castria:/i, ''))}</code></span>`
-                : `<span style="word-break: break-all;"><strong>Source URL:</strong> <a href="${c.url}" target="_blank">${c.url}</a></span>`;
+                : `<span style="word-break: break-all;"><strong>Source URL:</strong> <a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${escapedUrl}</a></span>`;
             const removalMeta = isCastria
                 ? `<span><strong>Ads:</strong> Removed (Castria aligner)</span>`
-                : `<span><strong>SponsorBlock:</strong> ${c.sponsorblock ? 'Remove Sponsors' : 'Disabled'}</span>`;
+                : `<span><strong>SponsorBlock:</strong> ${sbLabel}</span>`;
             
             return `
                 <div class="card">
                     <div class="card-header" style="margin-bottom: 1rem;">
-                        <h3 class="card-title">${icon} ${c.id}</h3>
-                        <span class="badge ${c.audio_count > 0 ? 'badge-success' : ''}">${c.audio_count} eps</span>
+                        <h3 class="card-title">${icon} ${escapedId}</h3>
+                        <span class="badge ${c.audio_count > 0 ? 'badge-success' : ''}">${escapeHtml(c.audio_count)} eps</span>
                     </div>
                     <div class="card-meta">
                         ${sourceMeta}
-                        <span><strong>Keep Limit:</strong> Newer ${c.limit}</span>
+                        <span><strong>Keep Limit:</strong> Newer ${escapeHtml(c.limit)}</span>
                         ${removalMeta}
-                        <span><strong>Interval:</strong> Every ${c.check_interval_hours} hr(s)</span>
-                        <span><strong>Last Checked:</strong> ${lastCheckText}</span>
-                        <span><strong>Next Check:</strong> ${nextCheckText}</span>
+                        <span><strong>Interval:</strong> Every ${escapeHtml(c.check_interval_hours)} hr(s)</span>
+                        <span><strong>Last Checked:</strong> ${escapeHtml(lastCheckText)}</span>
+                        <span><strong>Next Check:</strong> ${escapeHtml(nextCheckText)}</span>
                     </div>
                     <div class="card-actions">
-                        <button class="btn btn-sm btn-edit" data-id="${c.id}" data-url="${c.url}" data-limit="${c.limit}" data-sponsorblock="${c.sponsorblock}" data-interval="${c.check_interval_hours}">Edit</button>
-                        <button class="btn btn-sm btn-danger btn-delete" data-id="${c.id}">Delete</button>
+                        <button class="btn btn-sm btn-edit" data-id="${escapedId}" data-url="${escapedUrl}" data-limit="${escapeHtml(c.limit)}" data-sponsorblock="${escapedSponsorblock}" data-interval="${escapeHtml(c.check_interval_hours)}">Edit</button>
+                        <button class="btn btn-sm btn-danger btn-delete" data-id="${escapedId}">Delete</button>
                     </div>
                 </div>
             `;
@@ -201,10 +228,14 @@ export async function loadChannelsList() {
         document.querySelectorAll('.btn-edit').forEach(btn => {
             btn.addEventListener('click', () => {
                 const id = btn.dataset.id;
+                const rawSb = btn.dataset.sponsorblock;
+                const sbEnabled = Boolean(rawSb) && rawSb !== 'false';
+                editingSponsorblockValue = sbEnabled && rawSb !== 'true' ? rawSb : sbEnabled;
+
                 document.getElementById('edit-chan-id').value = id;
                 document.getElementById('edit-chan-url').value = btn.dataset.url;
                 document.getElementById('edit-chan-limit').value = btn.dataset.limit;
-                document.getElementById('edit-chan-sponsorblock').checked = btn.dataset.sponsorblock === 'true';
+                document.getElementById('edit-chan-sponsorblock').checked = sbEnabled;
                 document.getElementById('edit-chan-interval').value = btn.dataset.interval;
                 
                 document.getElementById('edit-modal-title').textContent = `Edit Feed: ${id}`;
@@ -220,7 +251,7 @@ export async function loadChannelsList() {
                 previewImg.onerror = () => {
                     previewImg.src = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60" viewBox="0 0 60 60"><rect width="60" height="60" fill="%232e2e2e"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" font-size="24" fill="%23888">📻</text></svg>';
                 };
-                previewImg.src = `/artwork/${id}.jpg?t=${Date.now()}`;
+                previewImg.src = `/artwork/${encodeURIComponent(id)}.jpg?t=${Date.now()}`;
                 
                 editChannelModal.classList.add('active');
             });
@@ -241,6 +272,6 @@ export async function loadChannelsList() {
         });
         
     } catch (err) {
-        channelsGrid.innerHTML = `<div style="color: var(--danger-color); grid-column: 1/-1;">Error: ${err.message}</div>`;
+        channelsGrid.innerHTML = `<div style="color: var(--danger-color); grid-column: 1/-1;">Error: ${escapeHtml(err.message)}</div>`;
     }
 }

@@ -1,6 +1,6 @@
 import { API } from './api.js';
-import { initChannels, loadChannelsList } from './channels.js';
-import { initJobs, updateJobsStatus } from './jobs.js';
+import { initChannels, loadChannelsList, escapeHtml, safeHttpUrl } from './channels.js';
+import { initJobs, stopJobs, updateJobsStatus } from './jobs.js';
 
 const loginScreen = document.getElementById('login-screen');
 const appLayout = document.getElementById('app-layout');
@@ -48,18 +48,22 @@ async function loadFeedsList() {
             feedsList.innerHTML = '<div style="color: var(--text-secondary); grid-column: 1/-1;">No generated podcast feeds found. Run a sync job first.</div>';
             return;
         }
-        feedsList.innerHTML = feeds.map(feed => `
+        feedsList.innerHTML = feeds.map(feed => {
+            const safeUrl = escapeHtml(safeHttpUrl(feed.url));
+            const escapedUrl = escapeHtml(feed.url);
+            return `
             <div class="card">
                 <div class="card-header" style="margin-bottom: 0.5rem;">
-                    <h3 class="card-title">📻 ${feed.title}</h3>
+                    <h3 class="card-title">📻 ${escapeHtml(feed.title)}</h3>
                 </div>
                 <div class="card-meta">
-                    <span style="word-break: break-all;"><strong>Feed URL:</strong> <a href="${feed.url}" target="_blank">${feed.url}</a></span>
-                    <span style="margin-top: 0.5rem;"><strong>Downloaded Episodes:</strong> ${feed.audio_count}</span>
+                    <span style="word-break: break-all;"><strong>Feed URL:</strong> <a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${escapedUrl}</a></span>
+                    <span style="margin-top: 0.5rem;"><strong>Downloaded Episodes:</strong> ${escapeHtml(feed.audio_count)}</span>
                 </div>
-                <button class="btn btn-sm btn-primary copy-feed-btn" data-url="${feed.url}">Copy URL</button>
+                <button class="btn btn-sm btn-primary copy-feed-btn" data-url="${escapedUrl}">Copy URL</button>
             </div>
-        `).join('');
+        `;
+        }).join('');
 
         // Register copy button listeners
         document.querySelectorAll('.copy-feed-btn').forEach(btn => {
@@ -75,7 +79,7 @@ async function loadFeedsList() {
             });
         });
     } catch (err) {
-        feedsList.innerHTML = `<div style="color: var(--danger-color); grid-column: 1/-1;">Failed to load feeds: ${err.message}</div>`;
+        feedsList.innerHTML = `<div style="color: var(--danger-color); grid-column: 1/-1;">Failed to load feeds: ${escapeHtml(err.message)}</div>`;
     }
 }
 
@@ -153,6 +157,7 @@ async function init() {
 }
 
 function showLogin() {
+    stopJobs();
     appLayout.style.display = 'none';
     loginScreen.style.display = 'flex';
     loginPassword.value = '';
